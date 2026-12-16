@@ -622,7 +622,9 @@ scenario('Fast uploads: browser sends straight to Drive, server verifies; falls 
   assert.ok(state.stats.fetches - fetchesBefore <= 3, 'no bytes went through the server');
   const f = Object.values(state.files).find(x => x.name.includes('_direct.png'));
   assert.ok(f && Buffer.compare(f.bytes, bytes) === 0, 'bytes intact');
-  err(call(A, 'api_finishUpload', st.uploadId), 'UPLOAD_EXPIRED'); // finished once only
+  // asking again (a reply lost on the way) gives the same creative back, never a second copy
+  assert.strictEqual(ok(call(A, 'api_finishUpload', st.uploadId)).versionId, done.versionId, 'finish is safe to repeat');
+  assert.strictEqual(Object.values(state.files).filter(x => x.name.includes('_direct.png')).length, 1);
 
   // 2. a fake file sent direct is caught at finish and removed
   const fake = Buffer.from('not really a png at all');
@@ -655,6 +657,74 @@ scenario('Fast uploads: browser sends straight to Drive, server verifies; falls 
   assert.strictEqual(ok(call(A, 'api_startUpload', Object.assign({ title: 'x', fileName: 'x.png', size: 10, origin: 'https://evil.example.com' }, base))).direct, '');
   const st5 = ok(call(A, 'api_startUpload', Object.assign({ title: 'y', fileName: 'y.png', size: 10, origin: ORIGIN }, base)));
   err(call(B, 'api_finishUpload', st5.uploadId), 'UPLOAD_EXPIRED');
+});
+
+scenario('Upload that hits a busy moment is retried, not lost; the other files still go for approval', () => {
+  const ORIGIN = 'https://n-abc123-0lu-script.googleusercontent.com';
+  function browserPut(sessionUri, buf) {
+    const s = state.sessions[sessionUri.split('/').pop()];
+    s.chunks.push(Buffer.from(buf)); s.received += buf.length;
+    const id = 'fi_busy_' + Object.keys(state.files).length;
+    state.files[id] = { id, name: s.meta.name, mime: s.mime, bytes: Buffer.concat(s.chunks), parent: s.meta.parents[0] };
+    s.fileId = id;
+  }
+  const sub = ok(call('', 'api_submitRequirement', { requesterName: 'Busy', department: 'Sales', brief: 'Busy portal test', preferredDate: future(3), quantity: 2 }));
+  const tid = ok(call(LEADER, 'api_listTasks', {})).find(x => x.requirementId === sub.requirementId).taskId;
+  ok(call(LEADER, 'api_assignTask', tid, { assigneeEmail: A, dueDate: future(3), priority: 'High' }));
+  const good = upload(A, { kind: 'version', taskId: tid, title: 'Banner 1' }, 'b1.png', png(300));
+  const bytes = png(500);
+  const st = ok(call(A, 'api_startUpload', { kind: 'version', taskId: tid, title: 'Banner 2', fileName: 'b2.png', size: bytes.length, origin: ORIGIN }));
+  browserPut(st.direct, bytes);
+  const realLock = env.ctx.LockService;
+  env.ctx.LockService = { getScriptLock: () => ({ tryLock: () => false, releaseLock() {} }) };
+  try { err(call(A, 'api_finishUpload', st.uploadId), 'BUSY'); } finally { env.ctx.LockService = realLock; }
+  // the browser tries again: the file is recorded once
+  const res = ok(call(A, 'api_finishUpload', st.uploadId));
+  assert.ok(res.done && res.versionId);
+  const vers = ok(call(A, 'api_getTask', tid)).deliverables.map(d => d.title);
+  assert.deepStrictEqual(vers.sort(), ['Banner 1', 'Banner 2']);
+  ok(call(A, 'api_submitForApproval', tid, [good.versionId, res.versionId]));
+  const d = ok(call(A, 'api_getTask', tid));
+  assert.ok(d.deliverables.every(x => x.status === 'Awaiting Approval'), 'both sent for approval, none left as draft');
+});
+
+scenario('Change status → "Completed — fully approved": approves what is waiting and completes the task', () => {
+  const sub = ok(call('', 'api_submitRequirement', { requesterName: 'Cat', department: 'Category', email: 'cat@example.org', brief: 'Category banners', preferredDate: future(5), quantity: 3 }));
+  const tid = ok(call(LEADER, 'api_listTasks', {})).find(x => x.requirementId === sub.requirementId).taskId;
+  ok(call(LEADER, 'api_assignTask', tid, { assigneeEmail: A, dueDate: future(4), priority: 'High' }));
+  const vs = ['One', 'Two', 'Three'].map(n => upload(A, { kind: 'version', taskId: tid, title: n }, n + '.png', png(200)).versionId);
+  ok(call(A, 'api_submitForApproval', tid, vs));
+  ok(call('', 'api_trackApproveMany', sub.trackToken, vs));
+  assert.strictEqual(ok(call(A, 'api_getTask', tid)).task.status, 'Completed');
+  // requester reopens all three for changes
+  ok(call('', 'api_trackReopen', sub.trackToken, sub.requirementId, { reason: 'Use the new size from the group', dueDate: future(2) }));
+  let d = ok(call(LEADER, 'api_getTask', tid));
+  assert.strictEqual(d.task.status, 'Changes Requested');
+  // designer sends a new version of one, uploads (not sent) a new version of another, the third is untouched
+  const one = d.deliverables.find(x => x.title === 'One').deliverableId, two = d.deliverables.find(x => x.title === 'Two').deliverableId;
+  const v2a = upload(A, { kind: 'version', taskId: tid, deliverableId: one }, 'one2.png', png(200)).versionId;
+  ok(call(A, 'api_submitForApproval', tid, [v2a]));
+  const v2b = upload(A, { kind: 'version', taskId: tid, deliverableId: two }, 'two2.png', png(200)).versionId;
+  // only the leader can do it
+  err(call(A, 'api_setTaskStatus', tid, 'Completed', { approveAll: true }), 'FORBIDDEN');
+  const r = ok(call(LEADER, 'api_setTaskStatus', tid, 'Completed', { approveAll: true, reason: 'Checked in the group' }));
+  assert.strictEqual(r.status, 'Completed');
+  assert.strictEqual(r.approvedNow, 2);
+  d = ok(call(LEADER, 'api_getTask', tid));
+  assert.strictEqual(d.task.status, 'Completed');
+  assert.ok(d.deliverables.every(x => x.status === 'Approved'), JSON.stringify(d.deliverables.map(x => x.status)));
+  const vOf = id => d.deliverables.flatMap(x => x.versions).find(v => v.versionId === id);
+  assert.strictEqual(vOf(v2a).status, 'Approved'); assert.strictEqual(vOf(v2b).status, 'Approved');
+  assert.strictEqual(vOf(vs[2]).status, 'Approved', 'untouched creative keeps its approved file');
+  // the requester got the final files email
+  assert.ok(state.mail.some(m => m.to === 'cat@example.org' && /Google Drive link/.test(m.subject)));
+  // the menu is gone once it's completed
+  err(call(LEADER, 'api_setTaskStatus', tid, 'Completed', { approveAll: true }), 'INVALID_STATE');
+  // a task with nothing uploaded can't be "fully approved"
+  const sub2 = ok(call('', 'api_submitRequirement', { requesterName: 'E', department: 'Sales', brief: 'Empty', preferredDate: future(5), quantity: 1 }));
+  const tid2 = ok(call(LEADER, 'api_listTasks', {})).find(x => x.requirementId === sub2.requirementId).taskId;
+  ok(call(LEADER, 'api_assignTask', tid2, { assigneeEmail: A, dueDate: future(4), priority: 'High' }));
+  err(call(LEADER, 'api_setTaskStatus', tid2, 'Completed', { approveAll: true }), 'VALIDATION');
 });
 
 scenario('Requester sees creatives in My requests: view any time, download approved ones', () => {

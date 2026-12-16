@@ -622,24 +622,31 @@ function statusModal() {
   var t = TASK.task, p = TASK.permissions;
   var opts = p.transitions.filter(function (x) { return x !== 'On Hold'; });   // hold has its own button (needs a reason)
   var canForce = p.canOverrideComplete && opts.indexOf('Completed') === -1;
-  modal({
+  // Creatives that "Completed — fully approved" would approve now (anything not yet approved, rejected or not selected).
+  var pendingN = TASK.deliverables.filter(function (d) { return ['Approved', 'Rejected', 'Not Selected'].indexOf(d.status) === -1 && d.versions.length; }).length;
+  var sm = modal({
     title: 'Change status',
     body: '<p class="muted">Current status: ' + statusBadge(t.status) + '</p>' +
       '<div class="field"><label class="req">Move to</label><select id="sto"><option value="">Choose…</option>' + opts.map(function (s) { return '<option>' + h(s) + '</option>'; }).join('') +
-      (canForce ? '<option value="__force">Completed (override — not all creatives approved)</option>' : '') + '</select></div>' +
+      (canForce ? '<option value="__full">Completed — fully approved</option>' +
+        '<option value="__force">Completed (override — not all creatives approved)</option>' : '') + '</select></div>' +
+      '<div class="alert info small hidden" id="stfull">Every creative is marked <b>Approved</b>' +
+        (pendingN ? ' — that approves the latest version of ' + pendingN + ' creative(s) that ' + (pendingN > 1 ? 'are' : 'is') + ' still waiting or had changes asked' : '') +
+        '. The task completes and the requester gets the final files link, the same as when the reviewer approves everything.</div>' +
       '<div class="field"><label id="streasonL">Reason</label><textarea id="streason" rows="2" maxlength="1000"></textarea><span class="hint">Recorded in the task history. Required for an override.</span></div>' +
-      '<p class="faint small">Approval statuses (Submitted, Changes Requested, Approved) are set automatically by the review workflow.</p><div class="alert bad hidden" data-form-error></div>',
+      '<p class="faint small">Submitted, Changes Requested and Approved are otherwise set automatically by the review workflow.</p><div class="alert bad hidden" data-form-error></div>',
     actions: [{ label: 'Cancel' }, {
       label: 'Update status', cls: 'primary', onClick: function (close, m) {
         var to = $('#sto', m).value, reason = $('#streason', m).value.trim();
         if (!to) return fieldErrors(m, 'Choose a status.');
-        var force = to === '__force';
+        var force = to === '__force', full = to === '__full';
         if (force && !reason) return fieldErrors(m, 'Add a reason for completing without full approval.');
-        return api('api_setTaskStatus', t.taskId, force ? 'Completed' : to, { override: force, reason: reason })
-          .then(function () { close(); toast('Status updated'); reloadTask(); }).catch(function (e) { fieldErrors(m, errMsg(e)); });
+        return api('api_setTaskStatus', t.taskId, force || full ? 'Completed' : to, { override: force, approveAll: full, reason: reason })
+          .then(function () { close(); toast(full ? 'Completed — every creative is approved' : 'Status updated'); loadNotifications(); reloadTask(); }).catch(function (e) { fieldErrors(m, errMsg(e)); });
       }
     }]
   });
+  $('#sto', sm.el).onchange = function () { $('#stfull', sm.el).classList.toggle('hidden', this.value !== '__full'); };
 }
 
 /* ---------- hold / resume / reopen / share ---------- */
@@ -961,28 +968,46 @@ function uploadModal(deliverableId, opts) {
         return runPool(files.slice(1).filter(function (x) { return x.state !== 'done'; }), 3, function (x) {
           return up(x, Object.assign({}, base, { deliverableId: parent, variant: true, title: '' }));
         });
-      }).then(function () { if (errs.length) throw errs[0]; });
+      });
     } else {
       chain = runPool(pending, 3, function (x) {
         return up(x, Object.assign({}, base, { title: files.length > 1 ? title + ' — ' + (files.indexOf(x) + 1) : title }));
-      }).then(function () { if (errs.length) throw errs[0]; });
+      });
     }
     return chain;
     });
+    // One file failing must not hold back the others: the ones that uploaded are still sent for approval
+    // (or delivered), and only the failed ones stay in the window to try again.
+    var failed = function () { return files.filter(function (x) { return x.state !== 'done'; }); };
+    var toSend = [];
     return chain.then(function () {
-      if (finalLink !== (t.finalLink || '')) return api('api_setFinalLink', t.taskId, finalLink);
+      if (finalLink !== (t.finalLink || '')) return apiRetry('api_setFinalLink', t.taskId, finalLink);
     }).then(function () {
-      if (opts.finish && created.length) return api('api_leaderDeliver', t.taskId, created).then(function () { return null; });
-      if (andSubmit && created.length) return api('api_submitForApproval', t.taskId, created).then(function (r) { return r; });
+      if (opts.finish && failed().length) return null;   // complete only once every file is in
+      toSend = created.slice(); created.length = 0;
+      if (opts.finish && toSend.length) return apiRetry('api_leaderDeliver', t.taskId, toSend).then(function () { return null; });
+      if (andSubmit && toSend.length) return apiRetry('api_submitForApproval', t.taskId, toSend);
     }).then(function (r) {
+      if (r && r.links && r.links.length) showLinks(r.links);
+      var bad = failed();
+      if (bad.length) {
+        fieldErrors(el, bad.length + ' of ' + files.length + ' file(s) didn’t upload' + (errs[0] ? ': ' + errMsg(errs[0]) : '.') + ' ' +
+          (opts.finish ? 'Click “Upload & complete” to try ' + (bad.length > 1 ? 'them' : 'it') + ' again — the task completes once every file is in.' :
+            (toSend.length ? 'The others were ' + (andSubmit ? 'uploaded and sent for approval' : 'uploaded') + '. ' : '') + 'Click “Upload” to try again.'));
+        errs.length = 0;
+        bad.forEach(function (x) { x.state = 'ready'; x.progress = 0; });
+        drawFiles();
+        if (toSend.length || created.length) { loadNotifications(); reloadTask(); }
+        return;
+      }
       close();
       toast(opts.finish ? 'Done — the task is complete and the requester has the Drive link' : andSubmit ? 'Uploaded and sent for approval' : 'Uploaded — submit it when you’re ready');
-      if (r && r.links && r.links.length) showLinks(r.links);
       loadNotifications();
       reloadTask();
     }).catch(function (e) {
-      fieldErrors(el, errMsg(e) + (created.length ? ' (' + created.length + ' file(s) were uploaded and kept.)' : ''));
-      if (created.length) reloadTask();
+      var kept = toSend.length || created.length;
+      fieldErrors(el, errMsg(e) + (kept ? ' (The file(s) are uploaded and kept' + (andSubmit ? ' — use “Submit for approval” on the task to send them.)' : '.)') : ''));
+      if (kept) reloadTask();
     });
   }
 }

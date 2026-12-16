@@ -1179,6 +1179,58 @@ const future = d => new Date(Date.now() + d * 864e5).toISOString().slice(0, 10);
       await page.click('.modal-f >> text=Close');
     });
 
+    await step('Upload window: one file fails → the others are still sent for approval; retry sends the rest', async () => {
+      const d = env.call(LEADER, 'api_createDirectTask', { title: 'Two banners', assigneeEmail: A, dueDate: future(3), quantity: 2 }).data;
+      await page.goto(BASE + '/page?as=' + A + '&r=task/' + d.taskId);
+      await page.waitForSelector('#aUpload');
+      // the second file's upload is refused once (as when Google is briefly unavailable and retries run out)
+      await page.evaluate(() => {
+        const real = window.api; window.__fail = 1;
+        window.api = function (name, c) {
+          if (name === 'api_startUpload' && c && c.fileName === 'b2.png' && window.__fail) { window.__fail = 0; return Promise.reject({ code: 'VALIDATION', message: 'Test failure.' }); }
+          return real.apply(null, arguments);
+        };
+      });
+      await page.click('#aUpload');
+      await page.fill('#u_title', 'Banner');
+      const fc = page.waitForEvent('filechooser');
+      await page.click('#u_drop');
+      await (await fc).setFiles([{ name: 'b1.png', mimeType: 'image/png', buffer: await bannerPng('B1', 10) }, { name: 'b2.png', mimeType: 'image/png', buffer: await bannerPng('B2', 40) }]);
+      await page.click('.modal-f >> text=Upload');
+      await page.waitForSelector('[data-form-error]:not(.hidden)', { timeout: 15000 });
+      assert.match(await page.textContent('[data-form-error]'), /1 of 2 file\(s\) didn’t upload: Test failure\. The others were uploaded and sent for approval/);
+      let t = env.call(A, 'api_getTask', d.taskId).data;
+      assert.deepStrictEqual(t.deliverables.map(x => x.status), ['Awaiting Approval'], 'the good file went for approval, not left as draft');
+      await page.click('.modal-f >> text=Upload');
+      await page.waitForFunction(() => !document.querySelector('.modal'), null, { timeout: 15000 });
+      t = env.call(A, 'api_getTask', d.taskId).data;
+      assert.deepStrictEqual(t.deliverables.map(x => x.status), ['Awaiting Approval', 'Awaiting Approval']);
+    });
+
+    await step('Change status: leader marks a reopened task "Completed — fully approved"', async () => {
+      const d = env.call(LEADER, 'api_createDirectTask', { title: 'Category banners winter', assigneeEmail: A, dueDate: future(3), quantity: 1 }).data;
+      const b = await bannerPng('Winter', 200);
+      const st = env.call(A, 'api_startUpload', { kind: 'version', taskId: d.taskId, title: 'Category Banner', fileName: 'w.png', size: b.length }).data;
+      const v = env.call(A, 'api_uploadChunk', st.uploadId, 0, b.toString('base64')).data;
+      env.call(A, 'api_submitForApproval', d.taskId, [v.versionId]);
+      env.call(LEADER, 'api_leaderDecision', v.versionId, 'changes', 'Use the new size');
+      await page.goto(BASE + '/page?as=' + LEADER + '&r=task/' + d.taskId);
+      await page.waitForSelector('#aStatus');
+      await page.click('#aStatus');
+      await page.waitForSelector('#sto');
+      const labels = await page.$$eval('#sto option', os => os.map(o => o.textContent));
+      assert.ok(labels.includes('Completed — fully approved'), labels.join(' | '));
+      await page.selectOption('#sto', '__full');
+      await page.waitForSelector('#stfull:not(.hidden)');
+      assert.ok((await page.textContent('#stfull')).includes('1 creative(s)'));
+      await shot('90-status-fully-approved');
+      await page.click('.modal-f >> text=Update status');
+      await page.waitForFunction(() => { const x = document.querySelector('.page-h'); return x && /Completed/.test(x.textContent); }, null, { timeout: 15000 });
+      const t = env.call(LEADER, 'api_getTask', d.taskId).data;
+      assert.strictEqual(t.task.status, 'Completed');
+      assert.strictEqual(t.deliverables[0].status, 'Approved');
+    });
+
     await step('Responsive: no horizontal overflow at tablet and phone widths', async () => {
       for (const [w, hgt, tag] of [[820, 1180, 'tablet'], [390, 844, 'mobile']]) {
         for (const [as, extra, name] of [[LEADER, '', 'leader'], [A, '', 'designer'], ['', '', 'form']]) {

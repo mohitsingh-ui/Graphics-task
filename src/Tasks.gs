@@ -571,6 +571,11 @@ function api_setTaskStatus(taskId, to, options) {
     var reason = str_(options.reason, 1000, 'Reason', false);
     return withLock_(function () {
       var t = requireTask_(u, taskId);
+      if (to === STATUS.COMPLETED && options.approveAll) {
+        if (!isLeader_(u)) throw AppError_('FORBIDDEN', 'Only the team leader can complete a task.');
+        if (CLOSED.indexOf(t.status) !== -1) throw AppError_('INVALID_STATE', 'This task is already ' + t.status.toLowerCase() + '.');
+        return approveAllAndComplete_(t, u, reason);
+      }
       if (to === STATUS.COMPLETED && t.status !== STATUS.APPROVED) {
         if (!isLeader_(u)) throw AppError_('FORBIDDEN', 'Only the team leader can complete a task.');
         if (!options.override || !reason) throw AppError_('VALIDATION', 'Not all deliverables are approved. Add a reason to override and complete anyway.');
@@ -599,6 +604,48 @@ function api_setTaskStatus(taskId, to, options) {
       return { status: dbGet_('Tasks', t.taskId).status };
     });
   });
+}
+
+/**
+ * Leader: "Completed — fully approved". Every creative still waiting (sent for approval, not yet sent,
+ * or with changes asked) is approved as it is now, the same way as approving it in the portal (points,
+ * final-files folder), and the task is completed. A creative reopened for changes whose current file
+ * was already approved just goes back to Approved. Rejected and "Not selected" creatives stay as they are.
+ * Caller holds the lock.
+ */
+function approveAllAndComplete_(t, u, reason) {
+  var note = reason || 'Marked fully approved by the team leader';
+  var approved = 0, newly = [];
+  taskDeliverables_(t.taskId).forEach(function (d) {
+    if (d.status === DSTATUS.REJECTED || d.status === DSTATUS.SKIPPED) return;
+    if (d.status === DSTATUS.APPROVED) { approved++; return; }
+    var v = d.latestVersionId ? dbGet_('CreativeVersions', d.latestVersionId) : null;
+    var prev = d.approvedVersionId ? dbGet_('CreativeVersions', d.approvedVersionId) : null;
+    if (!v || v.status === VSTATUS.APPROVED || v.status === VSTATUS.SUPERSEDED || v.status === VSTATUS.REJECTED || v.status === VSTATUS.SKIPPED) {
+      // Nothing new to approve: an earlier approved file is the final one.
+      if (prev && prev.status === VSTATUS.APPROVED) {
+        dbUpdate_('CreativeSubmissions', d.deliverableId, { status: DSTATUS.APPROVED, updatedAt: nowIso_() });
+        approved++;
+      }
+      return;
+    }
+    var r = dbFind_('ApprovalRequests', function (x) { return x.versionId === v.versionId && x.status === 'Open'; })[0];
+    if (!r) {
+      r = dbInsert_('ApprovalRequests', { requestId: 'APR-' + uuid_(), versionId: v.versionId, deliverableId: d.deliverableId,
+        taskId: t.taskId, status: 'Open', createdBy: u.email, createdAt: nowIso_(), closedAt: '' });
+      if (!v.submittedAt) dbUpdate_('CreativeVersions', v.versionId, { submittedAt: nowIso_() });
+    }
+    supersedeOpenRequests_(d.deliverableId, r.requestId);
+    applyDecision_(r, 'approved', note, { name: u.name, email: u.email }, 'portal', u, { quiet: true });
+    approved++; newly.push(d.title + ' · V' + v.versionNo);
+  });
+  if (!approved) throw AppError_('VALIDATION', 'There are no creatives on this task to approve. To finish it anyway, choose “Completed (override)” or use Close request.');
+  closeOpenRequests_(t.taskId, 'task completed');
+  var fresh = dbGet_('Tasks', t.taskId);
+  if (fresh.status !== STATUS.COMPLETED) {
+    completeTask_(fresh, u, 'Marked fully approved' + (newly.length ? ' (' + newly.length + ' creative(s) approved now)' : '') + (reason ? ': ' + reason : ''));
+  }
+  return { status: STATUS.COMPLETED, approvedNow: newly.length };
 }
 
 /* ---------- hold / resume / reopen ---------- */

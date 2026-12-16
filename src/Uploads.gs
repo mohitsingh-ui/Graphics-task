@@ -167,6 +167,7 @@ function signatureOk_(ext, bytes) {
 function api_uploadChunk(uploadId, offset, base64) {
   return respond_(function () {
     var o = ownUpload_(uploadId), rec = o.rec, user = o.user;
+    if (rec.doneResult) return rec.doneResult;   // already recorded (a retry after a lost reply)
     offset = Number(offset);
     if (offset !== rec.received) throw AppError_('UPLOAD_ORDER', 'Upload got out of sync. Please retry the file.');
     var bytes = Utilities.base64Decode(String(base64 || ''));
@@ -198,6 +199,7 @@ function api_uploadChunk(uploadId, offset, base64) {
 function api_finishUpload(uploadId) {
   return respond_(function () {
     var o = ownUpload_(uploadId), rec = o.rec, user = o.user;
+    if (rec.doneResult) return rec.doneResult;   // already recorded (a retry after a lost reply)
     var st = sessionStatus_(rec.sessionUri, rec.file.size);
     if (!st.done) {
       rec.received = st.received;
@@ -208,9 +210,19 @@ function api_finishUpload(uploadId) {
   });
 }
 
-/** Verifies a finished Drive file and records it. */
+/**
+ * Verifies a finished Drive file and records it. Safe to call again for the same upload: if recording
+ * fails for a passing reason (portal busy, a slow sheet), the upload stays open so the browser can retry
+ * it, and once recorded the same result is returned instead of a second copy being created.
+ */
 function completeUpload_(uploadId, rec, user, file) {
-  uploadCache_().remove('upl_' + sha256_(uploadId));
+  var out = recordUpload_(uploadId, rec, user, file);
+  rec.doneResult = out;
+  saveUpload_(uploadId, rec);
+  return out;
+}
+
+function recordUpload_(uploadId, rec, user, file) {
   var bad = '';
   if (Number(file.size) !== rec.file.size) bad = '"' + rec.file.name + '" didn’t arrive complete. Please try again.';
   else if (!rec.sigChecked && SIGNATURES[rec.file.ext]) {
@@ -218,6 +230,7 @@ function completeUpload_(uploadId, rec, user, file) {
     if (!head || !signatureOk_(rec.file.ext, head)) bad = '"' + rec.file.name + '" doesn’t look like a real .' + rec.file.ext + ' file.';
   }
   if (bad) {
+    uploadCache_().remove('upl_' + sha256_(uploadId));
     try { DriveApp.getFileById(file.id).setTrashed(true); } catch (e) { console.warn('Could not remove rejected upload ' + file.id); }
     throw AppError_('VALIDATION', bad);
   }

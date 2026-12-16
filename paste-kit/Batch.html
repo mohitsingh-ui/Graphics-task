@@ -692,11 +692,27 @@ function readChunk(file, start, end) {
  * onProgress(fraction 0..1). Resolves with the final server result.
  */
 var UPLOAD_DIRECT = true;
+
+/** Errors that pass on their own (busy portal, dropped connection, a slow Google service): worth another try. */
+function isPassingError(e) { return !!e && ['BUSY', 'NETWORK', 'INTERNAL', 'EMPTY', 'DRIVE_ERROR'].indexOf(e.code) !== -1; }
+
+/** Calls a server function, trying again (after 2 s, 4 s, 8 s) when the error is a passing one. */
+function apiRetry(name) {
+  var args = Array.prototype.slice.call(arguments);
+  function attempt(n) {
+    return api.apply(null, args).catch(function (e) {
+      if (!isPassingError(e) || n >= 3) throw e;
+      return new Promise(function (r) { setTimeout(r, 2000 * Math.pow(2, n)); }).then(function () { return attempt(n + 1); });
+    });
+  }
+  return attempt(0);
+}
+
 function uploadFile(file, ctx, onProgress) {
   var c = Object.assign({}, ctx, { fileName: file.name, size: file.size, mimeType: file.type, origin: UPLOAD_DIRECT ? location.origin : '' });
   var shown = 0;
   function prog(p) { p = Math.max(0.01, Math.min(0.99, p)); if (onProgress && p - shown >= 0.01) { shown = p; onProgress(p); } }
-  return api('api_startUpload', c).then(function (start) {
+  return apiRetry('api_startUpload', c).then(function (start) {
     prog(0.02);
     function viaServer(offset) {
       var chunk = start.chunkBytes;
@@ -711,14 +727,15 @@ function uploadFile(file, ctx, onProgress) {
       }
       function sendWithRetry(b64, attempt) {
         return api('api_uploadChunk', start.uploadId, offset, b64).catch(function (e) {
-          if (e.code === 'NETWORK' && attempt < 2) return new Promise(function (r) { setTimeout(r, 1500 * (attempt + 1)); }).then(function () { return sendWithRetry(b64, attempt + 1); });
+          if (isPassingError(e) && e.code !== 'DRIVE_ERROR' && attempt < 3) return new Promise(function (r) { setTimeout(r, 1500 * (attempt + 1)); }).then(function () { return sendWithRetry(b64, attempt + 1); });
           throw e;
         });
       }
       return next();
     }
     function finish() {
-      return api('api_finishUpload', start.uploadId).then(function (res) {
+      // The file is already in Drive here; if recording it hits a busy moment, try again rather than fail.
+      return apiRetry('api_finishUpload', start.uploadId).then(function (res) {
         return res.done ? res : viaServer(res.received || 0);
       });
     }
