@@ -245,6 +245,17 @@ dl.kv dd { margin: 0; word-break: break-word; }
 .badge-pick input:checked + span { border-color: var(--accent); background: var(--accent-soft); }
 .badge-pick input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
 .bulkbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--surface-2); position: sticky; top: 0; z-index: 2; }
+.bulk-acts .btn[disabled] { opacity: .45; }
+.camp-boxes { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.camp-box { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); cursor: pointer; font: inherit; color: inherit; transition: border-color .15s, box-shadow .15s; min-width: 0; }
+.camp-box:hover { box-shadow: var(--shadow-lg); }
+.camp-box.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent) inset; }
+.camp-box.quiet:not(.on) { opacity: .7; }
+.camp-box .prog { flex: 1; }
+.camp-box .cb-wait { flex: none; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 999px; background: var(--warn, #c98a1b); color: #fff; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+.camp-box .cb-wait.zero { background: var(--muted-soft); color: var(--text-3); }
+.camp-tag { font-size: 11px; } .camp-tag svg { width: 12px; height: 12px; vertical-align: -2px; }
+.appr-scope { margin-left: auto; align-self: center; font-size: 12.5px; color: var(--text-3); padding-right: 8px; } .appr-scope a { margin-left: 6px; }
 .ver > .pick, .bulkbar input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--ok); flex: none; margin-top: 2px; cursor: pointer; }
 .lightbox.gal { background: rgba(14,13,11,.97); }
 .gal .lb-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }

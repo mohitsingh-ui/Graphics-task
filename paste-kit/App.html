@@ -245,6 +245,17 @@ dl.kv dd { margin: 0; word-break: break-word; }
 .badge-pick input:checked + span { border-color: var(--accent); background: var(--accent-soft); }
 .badge-pick input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 1px; }
 .bulkbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--surface-2); position: sticky; top: 0; z-index: 2; }
+.bulk-acts .btn[disabled] { opacity: .45; }
+.camp-boxes { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-bottom: 16px; }
+.camp-box { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); cursor: pointer; font: inherit; color: inherit; transition: border-color .15s, box-shadow .15s; min-width: 0; }
+.camp-box:hover { box-shadow: var(--shadow-lg); }
+.camp-box.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 1px var(--accent) inset; }
+.camp-box.quiet:not(.on) { opacity: .7; }
+.camp-box .prog { flex: 1; }
+.camp-box .cb-wait { flex: none; min-width: 24px; height: 22px; padding: 0 7px; border-radius: 999px; background: var(--warn, #c98a1b); color: #fff; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+.camp-box .cb-wait.zero { background: var(--muted-soft); color: var(--text-3); }
+.camp-tag { font-size: 11px; } .camp-tag svg { width: 12px; height: 12px; vertical-align: -2px; }
+.appr-scope { margin-left: auto; align-self: center; font-size: 12.5px; color: var(--text-3); padding-right: 8px; } .appr-scope a { margin-left: 6px; }
 .ver > .pick, .bulkbar input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--ok); flex: none; margin-top: 2px; cursor: pointer; }
 .lightbox.gal { background: rgba(14,13,11,.97); }
 .gal .lb-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
@@ -1738,36 +1749,57 @@ function drawTasks() {
 }
 
 /* ================= APPROVALS (leader) ================= */
+/** Which campaign box is open on the Approvals page: null = all, '' = no campaign, else a campaignId. */
+var APPROVAL_CAMP = null;
+
 VIEWS.approvals = function (arg, el, token) {
   setCrumb('Creative approvals');
   var scope = arg === 'history' ? 'all' : 'open';
-  api('api_listApprovals', scope).then(function (rows) {
+  Promise.all([api('api_listApprovals', scope), api('api_approvalCampaigns').catch(function () { return []; })]).then(function (res) {
     if (stale(token)) return;
-    if (scope === 'open') navCount('approvals', rows.length);
-    el.innerHTML = '<div class="page-h"><div><h1>Creative approvals</h1><p>Creatives sent for review, and the decisions on them.</p></div></div>' +
+    var all = res[0], camps = res[1];
+    if (scope === 'open') navCount('approvals', all.length);
+    if (APPROVAL_CAMP !== null && !camps.some(function (c) { return c.campaignId === APPROVAL_CAMP; })) APPROVAL_CAMP = null;
+    var rows = APPROVAL_CAMP === null ? all : all.filter(function (r) { return (r.campaignId || '') === APPROVAL_CAMP; });
+    var cur = APPROVAL_CAMP === null ? null : camps.filter(function (c) { return c.campaignId === APPROVAL_CAMP; })[0];
+    var open = scope === 'open' && rows.length;
+    el.innerHTML = '<div class="page-h"><div><h1>Creative approvals</h1><p>Creatives sent for review, and the decisions on them. Pick a campaign to see only its creatives.</p></div></div>' +
+      approvalCampBoxes(camps, all.length, scope) +
       '<div class="card"><div class="tabs" style="padding:0 8px"><button data-go="approvals" class="' + (scope === 'open' ? 'on' : '') + '">Waiting for a decision</button>' +
-      '<button data-go="approvals/history" class="' + (scope === 'all' ? 'on' : '') + '">History</button></div>' +
-      (scope === 'open' && rows.length ? '<div class="bulkbar"><label class="check"><input type="checkbox" id="selAll"> Select all</label>' +
-        '<div class="row" style="gap:8px"><button class="btn sm" id="shareSel">' + icon('link') + ' Share for review</button>' +
+      '<button data-go="approvals/history" class="' + (scope === 'all' ? 'on' : '') + '">History</button>' +
+      (cur ? '<span class="appr-scope">' + h(cur.name) + ' · ' + rows.length + ' shown <a href="#" id="campAll">Show all</a></span>' : '') + '</div>' +
+      (open ? '<div class="bulkbar"><label class="check"><input type="checkbox" id="selAll"> Select all</label>' +
+        '<div class="row wrap bulk-acts" style="gap:8px"><span class="faint small" id="selN"></span><button class="btn sm" id="shareSel">' + icon('link') + ' Share for review</button>' +
+        '<button class="btn sm ghost" data-bulk="skipped" disabled>Not selected</button>' +
+        '<button class="btn sm ghost" data-bulk="rejected" disabled>' + icon('x') + ' Reject</button>' +
+        '<button class="btn sm danger" data-bulk="changes" disabled>' + icon('chat') + ' Request changes</button>' +
+        '<button class="btn sm ghost danger" data-bulk="delete" disabled>' + icon('trash') + ' Delete</button>' +
         '<button class="btn sm ok" id="bulkOk" disabled>' + icon('check') + ' Approve selected</button></div></div>' : '') +
       (rows.length ? rows.map(function (r) {
         var dec = r.decision;
         return '<div class="ver" data-req="' + h(r.requestId) + '">' +
-          (scope === 'open' && rows.length ? '<input type="checkbox" class="pick" data-pick="' + h(r.versionId) + '" aria-label="Select ' + h(r.deliverableTitle) + '">' : '') +
+          (open ? '<input type="checkbox" class="pick" data-pick="' + h(r.versionId) + '" aria-label="Select ' + h(r.deliverableTitle) + '">' : '') +
           '<div class="thumb" data-thumb="' + h(r.versionId) + '" data-name="' + h(r.deliverableTitle + ' · V' + r.versionNo) + '" data-sub="' + h(r.taskId + ' · ' + r.taskTitle + ' · by ' + r.uploadedByName) + '"' +
             ' data-status="' + h(r.status === 'Open' ? 'Awaiting approval' : r.decision ? (r.decision.decision === 'approved' ? 'Approved' : 'Changes requested') : '') + '">' + ext(r.fileName) + '</div>' +
           '<div class="grow"><div class="row wrap"><b>' + h(r.deliverableTitle) + '</b><span class="badge plain">V' + h(r.versionNo) + '</span>' +
-          (r.status === 'Open' ? statusBadge('Awaiting Approval') : dec ? statusBadge(dec.decision === 'approved' ? 'Approved' : dec.decision === 'rejected' ? 'Rejected' : dec.decision === 'skipped' ? 'Not Selected' : 'Changes Requested') : statusBadge(r.status)) + '</div>' +
+          (r.status === 'Open' ? statusBadge('Awaiting Approval') : dec ? statusBadge(dec.decision === 'approved' ? 'Approved' : dec.decision === 'rejected' ? 'Rejected' : dec.decision === 'skipped' ? 'Not Selected' : 'Changes Requested') : statusBadge(r.status)) +
+          (APPROVAL_CAMP === null ? '<span class="badge plain camp-tag">' + icon('board') + ' ' + h(r.campaignName || 'No campaign') + '</span>' : '') + '</div>' +
           '<div class="faint small"><a href="#" data-go="task/' + h(r.taskId) + '">' + h(r.taskId) + '</a> · ' + h(r.taskTitle) + ' · by <b>' + h(r.uploadedByName) + '</b> · sent ' + fmtDateTime(r.createdAt) + '</div>' +
           (dec ? '<div class="feedback ' + (dec.decision === 'approved' ? 'approved' : 'changes') + '">' + (dec.decision === 'rejected' ? '<b>Rejected</b> · ' : '') + (dec.reviewerName ? h(dec.reviewerName) + (dec.reviewerEmail ? ' (' + h(dec.reviewerEmail) + ')' : '') : 'Anonymous reviewer') +
             ' · ' + fmtDateTime(dec.decidedAt) + (dec.channel === 'portal' ? ' · in portal' : '') + (dec.comment ? '<div class="pre">' + h(dec.comment) + '</div>' : '') + '</div>' : '') +
           '</div>' +
-          (r.status === 'Open' ? '<div class="row wrap" style="flex:none"><button class="btn sm" data-link="' + h(r.versionId) + '">' + icon('link') + ' Link</button>' +
-            '<button class="btn sm ghost" data-skip="' + h(r.versionId) + '" title="Another option was picked — no points lost">Not selected</button><button class="btn sm ghost" data-rej="' + h(r.versionId) + '">Reject</button><button class="btn sm danger" data-chg="' + h(r.versionId) + '">Changes</button><button class="btn sm ok" data-ok="' + h(r.versionId) + '">Approve</button></div>' : '') +
-          '</div>';
-      }).join('') : emptyState(scope === 'open' ? 'Nothing waiting for a decision.' : 'No decisions yet.', '', 'check')) + '</div>' +
+          '<div class="row wrap" style="flex:none">' +
+          (r.status === 'Open' ? '<button class="btn sm" data-link="' + h(r.versionId) + '">' + icon('link') + ' Link</button>' +
+            '<button class="btn sm ghost" data-skip="' + h(r.versionId) + '" title="Another option was picked — no points lost">Not selected</button><button class="btn sm ghost" data-rej="' + h(r.versionId) + '">Reject</button><button class="btn sm danger" data-chg="' + h(r.versionId) + '">Changes</button><button class="btn sm ok" data-ok="' + h(r.versionId) + '">Approve</button>' : '') +
+          (r.versionId ? '<button class="btn sm ghost icon danger" data-del="' + h(r.versionId) + '" data-title="' + h(r.deliverableTitle) + '" title="Delete this creative and its whole history" aria-label="Delete ' + h(r.deliverableTitle) + '">' + icon('trash') + '</button>' : '') +
+          '</div></div>';
+      }).join('') : emptyState(scope === 'open' ? (cur ? 'Nothing from ' + cur.name + ' is waiting for a decision.' : 'Nothing waiting for a decision.') : 'No decisions yet.', '', 'check')) + '</div>' +
       (scope === 'open' ? '<div id="sharedLinks"></div>' : '');
     wireGo(el);
+    $all('[data-camp]', el).forEach(function (b) {
+      b.onclick = function () { var v = b.getAttribute('data-camp'); APPROVAL_CAMP = v === '*' ? null : v; render(APP.route, true); };
+    });
+    if ($('#campAll')) $('#campAll').onclick = function (e) { e.preventDefault(); APPROVAL_CAMP = null; render(APP.route, true); };
     if ($('#sharedLinks')) loadSharedLinks($('#sharedLinks'));
     loadThumbs(el);
     $all('[data-ok]', el).forEach(function (b) { b.onclick = function () { leaderDecide(b.getAttribute('data-ok'), 'approved'); }; });
@@ -1775,10 +1807,14 @@ VIEWS.approvals = function (arg, el, token) {
     $all('[data-rej]', el).forEach(function (b) { b.onclick = function () { leaderDecide(b.getAttribute('data-rej'), 'rejected'); }; });
     $all('[data-skip]', el).forEach(function (b) { b.onclick = function () { leaderDecide(b.getAttribute('data-skip'), 'skipped'); }; });
     $all('[data-link]', el).forEach(function (b) { b.onclick = function () { newReviewLink(b.getAttribute('data-link')); }; });
+    $all('[data-del]', el).forEach(function (b) { b.onclick = function () { deleteCreatives([b.getAttribute('data-del')], b.getAttribute('data-title')); }; });
     if ($('#selAll')) {
-      var picks = $all('[data-pick]', el), sync = function () {
-        var n = picks.filter(function (p) { return p.checked; }).length;
+      var picks = $all('[data-pick]', el), chosen = function () { return picks.filter(function (p) { return p.checked; }).map(function (p) { return p.getAttribute('data-pick'); }); };
+      var sync = function () {
+        var n = chosen().length;
         $('#bulkOk').disabled = !n;
+        $all('[data-bulk]', el).forEach(function (b) { b.disabled = !n; });
+        $('#selN').textContent = n ? n + ' selected' : '';
         $('#bulkOk').innerHTML = icon('check') + ' Approve selected' + (n ? ' (' + n + ')' : '');
         $('#shareSel').innerHTML = icon('link') + (n ? ' Share ' + n + ' for review' : ' Share all for review');
         $('#selAll').checked = n === picks.length; $('#selAll').indeterminate = n > 0 && n < picks.length;
@@ -1786,16 +1822,95 @@ VIEWS.approvals = function (arg, el, token) {
       picks.forEach(function (p) { p.onchange = sync; });
       $('#selAll').onchange = function () { var on = this.checked; picks.forEach(function (p) { p.checked = on; }); sync(); };
       $('#shareSel').onclick = function () {
-        var sel = picks.filter(function (p) { return p.checked; });
-        shareForReview((sel.length ? sel : picks).map(function (p) { return p.getAttribute('data-pick'); }));
+        var sel = chosen();
+        shareForReview(sel.length ? sel : picks.map(function (p) { return p.getAttribute('data-pick'); }), cur && cur.campaignId ? cur.name : '');
       };
       sync();
-      $('#bulkOk').onclick = function () {
-        bulkApprove(picks.filter(function (p) { return p.checked; }).map(function (p) { return p.getAttribute('data-pick'); }));
-      };
+      $('#bulkOk').onclick = function () { bulkApprove(chosen()); };
+      $all('[data-bulk]', el).forEach(function (b) {
+        b.onclick = function () {
+          var d = b.getAttribute('data-bulk'), ids = chosen();
+          if (!ids.length) return;
+          if (d === 'delete') deleteCreatives(ids); else bulkDecide(ids, d);
+        };
+      });
     }
   }).catch(function (e) { if (!stale(token)) viewError(el, e); });
 };
+
+/** Filter boxes on the Approvals page: one per campaign with its progress, plus "No campaign". */
+function approvalCampBoxes(camps, total, scope) {
+  var shown = camps.filter(function (c) { return c.waiting || c.campaignId; });
+  if (!shown.length) return '';
+  var box = function (key, name, waiting, c) {
+    var on = (APPROVAL_CAMP === null ? '*' : APPROVAL_CAMP) === key;
+    var pct = c && c.required ? Math.min(100, Math.round(c.approved / c.required * 100)) : 0;
+    return '<button type="button" class="camp-box' + (on ? ' on' : '') + (waiting ? '' : ' quiet') + '" data-camp="' + h(key) + '" aria-pressed="' + on + '">' +
+      '<div class="row between" style="gap:8px"><b class="ellipsis">' + h(name) + '</b>' +
+      '<span class="cb-wait' + (waiting ? '' : ' zero') + '" title="Creatives waiting for a decision">' + waiting + '</span></div>' +
+      (c ? '<div class="small faint">' + (c.required ? c.approved + ' of ' + c.required + ' approved' : 'Nothing required yet') + ' · ' + c.done + '/' + c.tasks + ' tasks done</div>' +
+        '<div class="row" style="gap:8px">' + progressBar(pct, pct >= 100) + '<span class="small faint">' + pct + '%</span></div>'
+        : '<div class="small faint">' + (scope === 'open' ? 'Every campaign' : 'Every decision') + '</div><div class="small">' + waiting + ' waiting for a decision</div>') +
+      '</button>';
+  };
+  return '<div class="camp-boxes" role="group" aria-label="Filter by campaign">' + box('*', 'All campaigns', total, null) +
+    shown.map(function (c) { return box(c.campaignId, c.name, c.waiting, c); }).join('') + '</div>';
+}
+
+/** Leader: reject / request changes / mark not selected for many creatives with one comment. */
+function bulkDecide(versionIds, decision) {
+  var n = versionIds.length, reject = decision === 'rejected', skip = decision === 'skipped', s = n > 1 ? 's' : '';
+  var title = reject ? 'Reject ' + n + ' creative' + s : skip ? 'Mark ' + n + ' creative' + s + ' as not selected' : 'Request changes on ' + n + ' creative' + s;
+  modal({
+    title: title,
+    body: (reject ? '<p class="muted">Rejected creatives won’t be used and don’t count toward their task. Each designer is told why, once per task.</p>'
+      : skip ? '<p class="muted">Use this when other options were picked. It isn’t a rejection — designers lose no points.</p>'
+      : '<p class="muted">The same feedback goes to every selected creative — handy when they share the same mistake. Each designer gets one message per task.</p>') +
+      '<div class="field"><label class="' + (skip ? '' : 'req') + '" for="bdc">' + (reject ? 'Why are they rejected?' : skip ? 'Note (optional)' : 'What should be changed?') + '</label>' +
+      '<textarea id="bdc" rows="4" maxlength="4000" placeholder="' + (reject ? 'e.g. Wrong product shot' : skip ? '' : 'e.g. Logo is too small, use the new price ₹499') + '"></textarea></div>' +
+      '<div class="small faint" id="bdp"></div><div class="alert bad hidden" data-form-error></div>',
+    actions: [{ label: 'Cancel' }, { label: reject ? 'Reject ' + n : skip ? 'Mark ' + n : 'Send to ' + n, cls: skip ? 'primary' : 'danger solid', onClick: function (close, m) {
+      var c = $('#bdc', m).value.trim(), done = 0, skipped = [], i = 0;
+      if (!skip && c.length < 5) return fieldErrors(m, reject ? 'Say why they’re rejected.' : 'Tell the designers what to change.');
+      function next() {
+        if (i >= versionIds.length) return Promise.resolve();
+        var batch = versionIds.slice(i, i + 25); i += 25;
+        $('#bdp', m).textContent = 'Working… ' + done + ' of ' + n;
+        return api('api_leaderDecideMany', batch, decision, c).then(function (r) { done += r.done; skipped = skipped.concat(r.skipped); return next(); });
+      }
+      return next().then(function () {
+        close();
+        toast((reject ? 'Rejected ' : skip ? 'Marked not selected: ' : 'Changes requested on ') + done + ' creative' + (done === 1 ? '' : 's') + (skipped.length ? ' · ' + skipped.length + ' skipped (already decided)' : ''));
+        loadNotifications(); render(APP.route);
+      }).catch(function (e) { fieldErrors(m, errMsg(e) + (done ? ' (' + done + ' were done)' : '')); });
+    } }]
+  });
+}
+
+/** Leader: delete creatives with every version, decision and review link. Can't be undone in the portal. */
+function deleteCreatives(versionIds, name, after) {
+  var n = versionIds.length;
+  modal({
+    title: n === 1 ? 'Delete ' + (name ? '“' + name + '”' : 'this creative') + '?' : 'Delete ' + n + ' creatives?',
+    body: '<p>This removes ' + (n === 1 ? 'the creative' : 'these creatives') + ' completely: every version, review link, approval or feedback, and ' +
+      (n === 1 ? 'its' : 'their') + ' lines in the task history. ' + (n === 1 ? 'It' : 'They') + ' won’t count toward the task any more.</p>' +
+      '<p class="muted small">This can’t be undone in the portal. The files go to the Drive trash for 30 days.</p>' +
+      '<div class="small faint" id="dlp"></div><div class="alert bad hidden" data-form-error></div>',
+    actions: [{ label: 'Cancel' }, { label: n === 1 ? 'Delete creative' : 'Delete ' + n, cls: 'danger solid', onClick: function (close, m) {
+      var done = 0, i = 0;
+      function next() {
+        if (i >= versionIds.length) return Promise.resolve();
+        var batch = versionIds.slice(i, i + 25); i += 25;
+        $('#dlp', m).textContent = 'Deleting… ' + done + ' of ' + n;
+        return api('api_deleteCreatives', batch).then(function (r) { done += r.deleted; return next(); });
+      }
+      return next().then(function () {
+        close(); toast('Deleted ' + done + ' creative' + (done === 1 ? '' : 's'));
+        if (after) after(); else render(APP.route);
+      }).catch(function (e) { fieldErrors(m, errMsg(e) + (done ? ' (' + done + ' were deleted)' : '')); });
+    } }]
+  });
+}
 
 function loadSharedLinks(box) {
   api('api_listBatchLinks').then(function (list) {

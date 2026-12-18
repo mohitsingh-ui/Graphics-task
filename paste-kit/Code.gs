@@ -3411,13 +3411,167 @@ function approvalRowDto_(r) {
   var d = dbGet_('CreativeSubmissions', r.deliverableId) || {};
   var t = dbGet_('Tasks', r.taskId) || {};
   var dec = dbFind_('ApprovalDecisions', function (x) { return x.requestId === r.requestId; })[0];
+  var camp = campaignOfTask_(t);
   return {
+    campaignId: camp ? camp.campaignId : '', campaignName: camp ? camp.name : '',
     requestId: r.requestId, status: r.status, createdAt: r.createdAt, closedAt: r.closedAt,
     versionId: v.versionId, versionNo: v.versionNo, fileName: v.fileName, mimeType: v.mimeType,
     deliverableTitle: d.title, deliverableId: d.deliverableId, taskId: t.taskId, taskTitle: t.title, campaign: t.campaign,
     dueDate: t.dueDate, dueTime: t.dueTime, uploadedBy: v.uploadedBy, uploadedByName: v.uploadedBy ? displayName_(v.uploadedBy) : '',
     decision: dec ? { decision: dec.decision, comment: dec.comment, reviewerName: dec.reviewerName, reviewerEmail: dec.reviewerEmail, decidedAt: dec.decidedAt, channel: dec.channel } : null
   };
+}
+
+/* ---------- bulk decisions, delete, campaign view (leader) ---------- */
+
+/**
+ * Leader: one decision for many creatives at once — approve, reject, request changes
+ * or "not selected" — with one shared comment (e.g. the same mistake on every creative).
+ * Already-decided creatives are skipped. One summary notification per task.
+ */
+function api_leaderDecideMany(versionIds, decision, comment) {
+  return respond_(function () {
+    var u = requireLeader_();
+    decision = oneOf_(String(decision || ''), DECISIONS, 'Decision');
+    var ids = (Array.isArray(versionIds) ? versionIds : []).map(String).filter(function (x, i, a) { return x && a.indexOf(x) === i; });
+    if (!ids.length) throw AppError_('VALIDATION', 'Select at least one creative.');
+    if (ids.length > 60) throw AppError_('VALIDATION', 'Choose up to 60 at a time.');
+    comment = str_(comment, 4000, 'Feedback', decision === 'changes' || decision === 'rejected');
+    var reviewer = { name: u.name, email: u.email };
+    var pick = function (id) {
+      var r = dbFind_('ApprovalRequests', function (x) { return x.versionId === id && x.status === 'Open'; })[0];
+      if (!r) throw AppError_('ALREADY_DECIDED', 'No longer waiting for approval.');
+      return r;
+    };
+    return withLock_(function () {
+      if (decision === 'approved') {
+        var a = approveMany_(ids, comment, reviewer, 'portal', u, pick);
+        return { done: a.approved, approved: a.approved, skipped: a.skipped };
+      }
+      var byTask = {}, done = 0, skipped = [];
+      ids.forEach(function (id) {
+        var r;
+        try { r = pick(id); } catch (e) { skipped.push({ versionId: id, reason: e.message || 'Skipped' }); return; }
+        var res = applyDecision_(r, decision, comment, reviewer, 'portal', u, { quiet: true });
+        done++;
+        var g = (byTask[res.task.taskId] = byTask[res.task.taskId] || { task: res.task, titles: [], versions: [] });
+        g.titles.push(res.d.title + ' V' + res.v.versionNo); g.versions.push(res.v);
+      });
+      var verb = decision === 'rejected' ? 'Rejected' : decision === 'skipped' ? 'Not selected' : 'Changes requested';
+      var ntype = decision === 'rejected' ? 'creative_rejected' : decision === 'skipped' ? 'creative_skipped' : 'changes_requested';
+      Object.keys(byTask).forEach(function (tid) {
+        var g = byTask[tid], n = g.titles.length, list = g.titles.join('\n');
+        var title = verb + ' (' + n + ' creative' + (n > 1 ? 's' : '') + '): ' + g.task.title;
+        var body = decision === 'rejected' ? 'These creatives won’t be used:\n' + list + '\n\nReason: ' + comment + '\n\nIf the task still needs more creatives, upload new ones.'
+          : decision === 'skipped' ? 'The reviewer picked other options. No points lost.\n' + list + (comment ? '\n\n“' + comment + '”' : '')
+          : 'Please change these creatives:\n' + list + '\n\nFeedback from the reviewer:\n\n' + comment;
+        var mail = [];
+        g.versions.forEach(function (v) { designerRecipients_(g.task, v, u).forEach(function (e) { if (mail.indexOf(e) === -1) mail.push(e); }); });
+        notify_(mail, ntype, title, body, 'task/' + tid, decision !== 'skipped');
+      });
+      return { done: done, skipped: skipped };
+    });
+  });
+}
+
+/**
+ * Leader: permanently deletes creatives (picked by any of their version ids) with their whole
+ * history — every version, review link, decision and activity line. Drive files go to the
+ * Drive trash (recoverable for 30 days). The task's status is re-derived afterwards.
+ */
+function api_deleteCreatives(versionIds) {
+  return respond_(function () {
+    var u = requireLeader_();
+    var ids = (Array.isArray(versionIds) ? versionIds : [versionIds]).map(String).filter(function (x, i, a) { return x && a.indexOf(x) === i; });
+    if (!ids.length) throw AppError_('VALIDATION', 'Select at least one creative.');
+    if (ids.length > 60) throw AppError_('VALIDATION', 'Delete up to 60 at a time.');
+    return withLock_(function () {
+      var dels = {}, tasks = {};
+      ids.forEach(function (id) {
+        var v = dbGet_('CreativeVersions', id);
+        if (v && v.deliverableId) dels[v.deliverableId] = true;
+      });
+      var delIds = Object.keys(dels);
+      if (!delIds.length) throw AppError_('NOT_FOUND', 'Those creatives no longer exist.');
+
+      var subs = dbFind_('CreativeSubmissions', function (d) { return dels[d.deliverableId]; });
+      subs.forEach(function (d) { tasks[d.taskId] = tasks[d.taskId] || []; tasks[d.taskId].push(d.title); });
+      var versions = dbFind_('CreativeVersions', function (v) { return dels[v.deliverableId]; });
+      var verIds = {}, files = [];
+      versions.forEach(function (v) { verIds[v.versionId] = true; files.push(v.fileId, v.approvedFileId); });
+      var reqIds = {};
+      dbFind_('ApprovalRequests', function (r) { return dels[r.deliverableId]; }).forEach(function (r) { reqIds[r.requestId] = true; });
+
+      // Activity lines about these creatives ("<title> · V<n>"), unless another creative on the task has the same title.
+      var keepTitles = {};
+      dbFind_('CreativeSubmissions', function (d) { return tasks[d.taskId] && !dels[d.deliverableId]; })
+        .forEach(function (d) { keepTitles[d.taskId + '|' + d.title] = true; });
+      var mentions = function (a) {
+        var titles = tasks[a.taskId];
+        if (!titles) return false;
+        return titles.some(function (t) {
+          return !keepTitles[a.taskId + '|' + t] && t && (String(a.toValue).indexOf(t + ' · V') === 0 || String(a.toValue) === t);
+        });
+      };
+
+      dbDeleteWhere_('ReviewTokens', function (k) { return reqIds[k.requestId]; });
+      dbDeleteWhere_('ApprovalDecisions', function (x) { return dels[x.deliverableId]; });
+      dbDeleteWhere_('ApprovalRequests', function (x) { return dels[x.deliverableId]; });
+      dbDeleteWhere_('CreativeVersions', function (x) { return dels[x.deliverableId]; });
+      dbDeleteWhere_('CreativeSubmissions', function (x) { return dels[x.deliverableId]; });
+      dbDeleteWhere_('TaskActivity', mentions);
+      // Shared review links stop showing them.
+      dbAll_('ReviewBatches').forEach(function (b) {
+        var list = String(b.versionIds || '').split(',').filter(String);
+        var left = list.filter(function (x) { return !verIds[x]; });
+        if (left.length !== list.length) dbUpdate_('ReviewBatches', b.batchId, { versionIds: left.join(',') });
+      });
+
+      files.filter(Boolean).forEach(function (f) { try { DriveApp.getFileById(f).setTrashed(true); } catch (e) { /* already gone */ } });
+
+      Object.keys(tasks).forEach(function (tid) {
+        var n = tasks[tid].length;
+        logActivity_(tid, u, 'creative_deleted', '', '', 'Deleted ' + n + ' creative' + (n > 1 ? 's' : '') + ' and their history', 'leader');
+        recomputeTaskStatus_(tid, u);
+      });
+      console.log('Creatives ' + delIds.join(',') + ' deleted by ' + u.email);
+      return { deleted: delIds.length, versions: versions.length };
+    });
+  });
+}
+
+/**
+ * Leader: the campaigns behind the creatives waiting for a decision, with each one's progress,
+ * for the filter boxes on the Approvals page. Work with no campaign is grouped as campaignId ''.
+ */
+function api_approvalCampaigns() {
+  return respond_(function () {
+    requireLeader_();
+    var open = dbFind_('ApprovalRequests', function (r) { return r.status === 'Open'; });
+    var waiting = {}, noneTasks = {};
+    open.forEach(function (r) {
+      var c = campaignOfTask_(dbGet_('Tasks', r.taskId));
+      var key = c ? c.campaignId : '';
+      waiting[key] = (waiting[key] || 0) + 1;
+      if (!key) noneTasks[r.taskId] = true;
+    });
+    var out = dbAll_('Campaigns').filter(function (c) { return bool_(c.active) || waiting[c.campaignId]; }).map(function (c) {
+      var tasks = campaignTasks_(c.campaignId), cc = categoryCounts_(tasks);
+      return { campaignId: c.campaignId, name: c.name, active: bool_(c.active), waiting: waiting[c.campaignId] || 0,
+        tasks: tasks.length, done: tasks.filter(function (t) { return t.status === STATUS.COMPLETED; }).length,
+        required: tasks.reduce(function (s, t) { return s + filesRequired_(t); }, 0), approved: cc.approved };
+    }).sort(function (a, b) { return (b.waiting - a.waiting) || (b.active - a.active) || (a.name < b.name ? -1 : 1); });
+    var nt = Object.keys(noneTasks).map(function (id) { return dbGet_('Tasks', id); }).filter(Boolean);
+    out.push({ campaignId: '', name: 'No campaign', active: true, waiting: waiting[''] || 0, tasks: nt.length,
+      done: nt.filter(function (t) { return t.status === STATUS.COMPLETED; }).length,
+      required: nt.reduce(function (s, t) { return s + filesRequired_(t); }, 0), approved: categoryCounts_(nt).approved });
+    return out;
+  });
+}
+
+function campaignOfTask_(t) {
+  if (!t || !t.requirementId) return null;
+  return campaignOf_(dbGet_('Requirements', t.requirementId));
 }
 
 /* ======================= Review.gs ======================= */
