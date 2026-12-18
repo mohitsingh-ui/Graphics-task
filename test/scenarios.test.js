@@ -2002,6 +2002,63 @@ scenario('After an update, a page that only reads data creates new tables itself
   assert.ok(state.spreadsheets[state.props.SPREADSHEET_ID].sheets.Campaigns, 'sheet recreated');
 });
 
+scenario('Approvals: bulk reject / changes, delete with history, campaign boxes', () => {
+  const mk = (qty, title) => {
+    const s = ok(call('', 'api_submitRequirement', { requesterName: 'Bulk2', department: 'Sales', email: 'bulk2@example.org', brief: title, preferredDate: future(3), quantity: qty }));
+    const tid = ok(call(LEADER, 'api_listTasks', {})).find(x => x.requirementId === s.requirementId).taskId;
+    ok(call(LEADER, 'api_assignTask', tid, { assigneeEmail: A, dueDate: future(3), priority: 'High' }));
+    const ids = [];
+    for (let i = 0; i < qty; i++) ids.push(upload(A, { kind: 'version', taskId: tid, title: title + ' ' + i }, 'c' + i + '.png', png(500)).versionId);
+    ok(call(A, 'api_submitForApproval', tid, ids));
+    return { s, tid, ids };
+  };
+  const x = mk(4, 'NYX'), y = mk(2, 'NYY');
+  ok(call(LEADER, 'api_setTasksCampaign', [x.tid], '', 'New Year Sale'));
+  // campaign shows on rows and in the filter boxes, with "No campaign" for the rest
+  const rows = ok(call(LEADER, 'api_listApprovals', 'open'));
+  assert.strictEqual(rows.find(r => r.versionId === x.ids[0]).campaignName, 'New Year Sale');
+  assert.strictEqual(rows.find(r => r.versionId === y.ids[0]).campaignId, '');
+  let boxes = ok(call(LEADER, 'api_approvalCampaigns'));
+  const ny = boxes.find(b => b.name === 'New Year Sale');
+  assert.strictEqual(ny.waiting, 4); assert.strictEqual(ny.required, 4); assert.strictEqual(ny.approved, 0);
+  assert.ok(boxes.find(b => b.campaignId === '').waiting >= 2);
+  err(call(A, 'api_approvalCampaigns'), 'FORBIDDEN');
+  // one comment for many: changes needs a reason
+  err(call(A, 'api_leaderDecideMany', x.ids, 'changes', 'Fix the logo on all'), 'FORBIDDEN');
+  err(call(LEADER, 'api_leaderDecideMany', x.ids, 'changes', ''), 'VALIDATION');
+  const ch = ok(call(LEADER, 'api_leaderDecideMany', x.ids.slice(0, 2), 'changes', 'Logo too small on all of these'));
+  assert.strictEqual(ch.done, 2);
+  const mineN = env.ctx.dbFind_('Notifications', n => n.recipientEmail === A && n.route === 'task/' + x.tid && /Changes requested/.test(n.title));
+  assert.strictEqual(mineN.length, 1, 'one message per task');
+  assert.ok(/\(2 creatives\)/.test(mineN[0].title) && /Logo too small/.test(mineN[0].body));
+  assert.strictEqual(ok(call(LEADER, 'api_getTask', x.tid)).task.status, 'Changes Requested');
+  const rj = ok(call(LEADER, 'api_leaderDecideMany', [x.ids[2], x.ids[0]], 'rejected', 'Wrong product shot'));
+  assert.strictEqual(rj.done, 1); assert.strictEqual(rj.skipped.length, 1, 'already decided is skipped');
+  const ap = ok(call(LEADER, 'api_leaderDecideMany', [x.ids[3]], 'approved', ''));
+  assert.strictEqual(ap.done, 1);
+  boxes = ok(call(LEADER, 'api_approvalCampaigns'));
+  assert.strictEqual(boxes.find(b => b.name === 'New Year Sale').waiting, 0);
+  assert.strictEqual(boxes.find(b => b.name === 'New Year Sale').approved, 1);
+  // delete: a creative and its whole history go; the other creatives stay
+  const link = ok(call(LEADER, 'api_createBatchLink', y.ids, 'Y set'));
+  err(call(A, 'api_deleteCreatives', [y.ids[0]]), 'FORBIDDEN');
+  const fileId = env.ctx.dbGet_('CreativeVersions', y.ids[0]).fileId;
+  const dl = ok(call(LEADER, 'api_deleteCreatives', [y.ids[0], x.ids[0]]));
+  assert.strictEqual(dl.deleted, 2);
+  assert.ok(!env.ctx.dbGet_('CreativeVersions', y.ids[0]));
+  assert.ok(!ok(call(LEADER, 'api_listApprovals', 'all')).some(r => r.versionId === y.ids[0] || r.versionId === x.ids[0]));
+  const ty = ok(call(LEADER, 'api_getTask', y.tid));
+  assert.strictEqual(ty.deliverables.length, 1);
+  assert.ok(!ty.activity || !ty.activity.some(a => String(a.toValue || '').startsWith('NYY 0 · V')), 'history lines gone');
+  const tx = ok(call(LEADER, 'api_getTask', x.tid));
+  assert.strictEqual(tx.deliverables.length, 3);
+  assert.ok(state.files[fileId] ? state.files[fileId].trashed : true, 'file trashed');
+  const batch = env.ctx.dbFind_('ReviewBatches', b => b.title === 'Y set')[0];
+  assert.strictEqual(String(batch.versionIds), y.ids[1]);
+  err(call(LEADER, 'api_deleteCreatives', [y.ids[0]]), 'NOT_FOUND');
+  assert.ok(link);
+});
+
 scenario('Pages render: public form, review, app shell, no-access', () => {
   const pub = env.ctx.doGet({ parameter: {} });
   state.currentUser = '';

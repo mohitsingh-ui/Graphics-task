@@ -271,6 +271,56 @@ const future = d => new Date(Date.now() + d * 864e5).toISOString().slice(0, 10);
       await page.waitForSelector('.req-card >> text=Completed');
     });
 
+    await step('Approvals: campaign boxes filter; bulk changes, reject and delete', async () => {
+      const mk = async (qty, title) => {
+        const s = env.call('', 'api_submitRequirement', { requesterName: 'Camp', department: 'Marketing', brief: title, preferredDate: future(5), quantity: qty }).data;
+        const tid = env.call(LEADER, 'api_listTasks', {}).data.find(x => x.requirementId === s.requirementId).taskId;
+        env.call(LEADER, 'api_assignTask', tid, { assigneeEmail: A, dueDate: future(5), priority: 'High' });
+        const ids = [];
+        for (let i = 0; i < qty; i++) {
+          const b = await bannerPng(title + ' ' + (i + 1), 20 + i * 15);
+          const st = env.call(A, 'api_startUpload', { kind: 'version', taskId: tid, title: title + ' ' + (i + 1), fileName: 'c' + i + '.png', size: b.length }).data;
+          ids.push(env.call(A, 'api_uploadChunk', st.uploadId, 0, b.toString('base64')).data.versionId);
+        }
+        env.call(A, 'api_submitForApproval', tid, ids);
+        return tid;
+      };
+      const t1 = await mk(4, 'GT meta'), t2 = await mk(2, 'Amazon listing');
+      await mk(2, 'Loose post');
+      env.call(LEADER, 'api_setTasksCampaign', [t1], '', 'New Year Sale');
+      env.call(LEADER, 'api_setTasksCampaign', [t2], '', 'Amazon Jan');
+      await page.goto(BASE + '/page?as=' + LEADER);
+      await page.waitForSelector('.kpis');
+      await page.click('[data-r="approvals"]');
+      await page.waitForSelector('.camp-boxes');
+      assert.strictEqual(await page.locator('.ver').count(), 8);
+      await shot('91-approvals-campaign-boxes');
+      await page.click('.camp-box:has-text("New Year Sale")');
+      await page.waitForSelector('.camp-box.on:has-text("New Year Sale")');
+      assert.strictEqual(await page.locator('.ver').count(), 4);
+      await page.locator('[data-pick]').nth(0).check();
+      await page.locator('[data-pick]').nth(1).check();
+      await shot('92-approvals-campaign-selected');
+      await page.click('[data-bulk="changes"]');
+      await page.fill('#bdc', 'Logo is too small on these — please enlarge it');
+      await shot('93-bulk-request-changes');
+      await page.click('.modal-f >> text=Send to 2');
+      await page.waitForSelector('text=Changes requested on 2 creatives');
+      await page.waitForFunction(() => document.querySelectorAll('.ver').length === 2);
+      await page.click('.camp-box:has-text("No campaign")');
+      await page.waitForSelector('.camp-box.on:has-text("No campaign")');
+      assert.strictEqual(await page.locator('.ver').count(), 2);
+      await page.check('#selAll');
+      await page.click('[data-bulk="delete"]');
+      await shot('94-bulk-delete-confirm');
+      await page.click('.modal-f >> text=Delete 2');
+      await page.waitForSelector('text=Deleted 2 creatives');
+      await page.click('.camp-box:has-text("All campaigns")');
+      await page.waitForFunction(() => document.querySelectorAll('.ver').length === 4);
+      await shot('95-approvals-after-bulk');
+      env.call(LEADER, 'api_leaderApproveMany', env.call(LEADER, 'api_listApprovals', 'open').data.map(r => r.versionId), ''); // leave nothing waiting for the next steps
+    });
+
     await step('Gallery: arrows/keys move between creatives; approve & request changes below the image', async () => {
       const s = env.call('', 'api_submitRequirement', { requesterName: 'Gallery', department: 'Marketing', brief: 'Diwali sale set', preferredDate: future(5), quantity: 3 }).data;
       const tid = env.call(LEADER, 'api_listTasks', {}).data.find(x => x.requirementId === s.requirementId).taskId;
